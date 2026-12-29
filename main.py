@@ -10,6 +10,9 @@ app = FastAPI(title="Sintetica GyA API con WebSockets")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
+DAYS_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+WEEKS_AHEAD = 8  # Horizonte automático de reservas futuras
+
 class ConnectionManager:
     def __init__(self):
         self.active_connections: list[WebSocket] = []
@@ -46,6 +49,18 @@ def init_db():
             amount_paid REAL NOT NULL
         )
     """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS fixed_rules (
+            id SERIAL PRIMARY KEY,
+            customer_name TEXT NOT NULL,
+            day_of_week INTEGER NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL,
+            amount_paid REAL NOT NULL,
+            start_date TEXT NOT NULL,
+            active BOOLEAN DEFAULT TRUE
+        )
+    """)
     conn.commit()
     cursor.close()
     conn.close()
@@ -59,6 +74,50 @@ class Booking(BaseModel):
     start_time: time
     end_time: time
     amount_paid: float
+
+class FixedRuleCreate(BaseModel):
+    customer_name: str
+    start_date: date
+    start_time: time
+    end_time: time
+    amount_paid: float
+
+def sync_fixed_rules(conn):
+    """Asegura que todas las reglas fijas activas tengan reservas creadas hasta WEEKS_AHEAD semanas adelante."""
+    cursor = conn.cursor()
+    today = date.today()
+    horizon = today + timedelta(weeks=WEEKS_AHEAD)
+
+    cursor.execute("""
+        SELECT id, customer_name, day_of_week, start_time, end_time, amount_paid, start_date
+        FROM fixed_rules
+        WHERE active = TRUE
+    """)
+    rules = cursor.fetchall()
+
+    for rule_id, c_name, dow, s_time, e_time, amount, r_start_str in rules:
+        r_start = date.fromisoformat(r_start_str)
+        # Empezar desde hoy o desde la fecha de inicio de la regla (la que sea posterior)
+        cursor_date = max(today, r_start)
+        # Avanzar hasta el próximo día de la semana que coincida con la regla
+        days_until = (dow - cursor_date.weekday()) % 7
+        target_date = cursor_date + timedelta(days=days_until)
+
+        while target_date <= horizon:
+            t_str = target_date.isoformat()
+            # Solo insertar si ese horario está libre ese día
+            cursor.execute("""
+                SELECT 1 FROM bookings WHERE booking_date = %s AND start_time = %s
+            """, (t_str, s_time))
+            if not cursor.fetchone():
+                cursor.execute("""
+                    INSERT INTO bookings (customer_name, booking_date, start_time, end_time, amount_paid)
+                    VALUES (%s, %s, %s, %s, %s)
+                """, (f"{c_name} (Fijo)", t_str, s_time, e_time, amount))
+            target_date += timedelta(days=7)
+
+    conn.commit()
+    cursor.close()
 
 @app.get("/", response_class=HTMLResponse)
 def read_root():
@@ -79,6 +138,9 @@ def get_bookings(response: Response):
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     
     conn = get_db_connection()
+    # Autocompletar reservas fijas futuras antes de responder
+    sync_fixed_rules(conn)
+
     cursor = conn.cursor()
     cursor.execute("SELECT id, customer_name, booking_date, start_time, end_time, amount_paid FROM bookings")
     rows = cursor.fetchall()
@@ -140,59 +202,114 @@ async def delete_booking(booking_id: int):
     await manager.broadcast("refresh")
     return {"status": "success", "message": "Reserva eliminada"}
 
+# 📌 CREAR NUEVA REGLA DE CANCHA FIJA
+@app.post("/api/fixed-rules")
+async def create_fixed_rule(rule: FixedRuleCreate):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    dow = rule.start_date.weekday()
+    s_time_str = str(rule.start_time)
+    e_time_str = str(rule.end_time)
+    clean_name = rule.customer_name.strip()
+
+    # Evitar duplicar una regla activa para el mismo día y hora
+    cursor.execute("""
+        SELECT customer_name FROM fixed_rules
+        WHERE active = TRUE AND day_of_week = %s AND start_time = %s
+    """, (dow, s_time_str))
+    existing = cursor.fetchone()
+    if existing:
+        cursor.close()
+        conn.close()
+        return {"status": "error", "message": f"Ya existe una cancha fija los {DAYS_ES[dow]} a las {s_time_str[:5]} ({existing[0]})"}
+
+    cursor.execute("""
+        INSERT INTO fixed_rules (customer_name, day_of_week, start_time, end_time, amount_paid, start_date, active)
+        VALUES (%s, %s, %s, %s, %s, %s, TRUE)
+    """, (clean_name, dow, s_time_str, e_time_str, rule.amount_paid, str(rule.start_date)))
+    conn.commit()
+    cursor.close()
+
+    # Generar inmediatamente las reservas futuras en bookings
+    sync_fixed_rules(conn)
+    conn.close()
+
+    await manager.broadcast("refresh")
+    return {"status": "success", "message": "Cancha fija creada y programada automáticamente"}
+
 @app.get("/api/fixed-clients")
 def get_fixed_clients():
     today_str = date.today().isoformat()
     conn = get_db_connection()
+    sync_fixed_rules(conn)
     cursor = conn.cursor()
+
     cursor.execute("""
-        SELECT customer_name, booking_date, start_time, amount_paid 
-        FROM bookings 
-        WHERE customer_name LIKE '%%(Fijo%%' AND booking_date >= %s
-        ORDER BY booking_date ASC, start_time ASC
-    """, (today_str,))
+        SELECT id, customer_name, day_of_week, start_time, amount_paid, start_date
+        FROM fixed_rules
+        WHERE active = TRUE
+        ORDER BY day_of_week ASC, start_time ASC
+    """)
     rows = cursor.fetchall()
+
+    result = []
+    for r_id, c_name, dow, s_time, amount, r_start in rows:
+        cursor.execute("""
+            SELECT booking_date, start_time FROM bookings
+            WHERE customer_name = %s AND booking_date >= %s
+            ORDER BY booking_date ASC
+            LIMIT 1
+        """, (f"{c_name} (Fijo)", today_str))
+        next_b = cursor.fetchone()
+
+        result.append({
+            "id": r_id,
+            "base_name": c_name,
+            "day_name": DAYS_ES[dow],
+            "start_time": s_time[:5],
+            "amount_paid": amount,
+            "start_date": r_start,
+            "next_booking_date": next_b[0] if next_b else r_start,
+            "next_booking_time": next_b[1][:5] if next_b else s_time[:5]
+        })
+
     cursor.close()
     conn.close()
+    return result
 
-    clients_dict = {}
-    for row in rows:
-        full_name, b_date, s_time, amount = row
-        base_name = full_name.split(" (Fijo")[0].strip()
-        
-        if base_name not in clients_dict:
-            clients_dict[base_name] = {
-                "base_name": base_name,
-                "bookings_count": 0,
-                "next_booking_date": b_date,
-                "next_booking_time": s_time[:5],
-                "amount_paid": amount
-            }
-        clients_dict[base_name]["bookings_count"] += 1
-
-    return list(clients_dict.values())
-
-@app.delete("/api/fixed-clients/{base_name}")
-async def delete_fixed_client(base_name: str):
+@app.delete("/api/fixed-clients/{rule_id}")
+async def delete_fixed_client(rule_id: int):
     today_str = date.today().isoformat()
-    decoded_name = urllib.parse.unquote(base_name)
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    search_pattern = f"{decoded_name} (Fijo%"
+
+    cursor.execute("SELECT customer_name FROM fixed_rules WHERE id = %s", (rule_id,))
+    row = cursor.fetchone()
+    if not row:
+        cursor.close()
+        conn.close()
+        return {"status": "error", "message": "Regla de cliente fijo no encontrada"}
+
+    base_name = row[0]
+
+    # 1. Desactivar la regla para que nunca vuelva a generar reservas futuras
+    cursor.execute("UPDATE fixed_rules SET active = FALSE WHERE id = %s", (rule_id,))
+
+    # 2. Eliminar solo las reservas de HOY en adelante (el pasado queda intacto)
+    search_pattern = f"{base_name} (Fijo%"
     cursor.execute("""
-        DELETE FROM bookings 
-        WHERE (customer_name LIKE %s OR customer_name = %s) 
-          AND booking_date >= %s
-    """, (search_pattern, decoded_name, today_str))
-    
+        DELETE FROM bookings
+        WHERE customer_name LIKE %s AND booking_date >= %s
+    """, (search_pattern, today_str))
+
     deleted_count = cursor.rowcount
     conn.commit()
     cursor.close()
     conn.close()
-    
+
     await manager.broadcast("refresh")
-    return {"status": "success", "message": f"Se eliminaron {deleted_count} reservas futuras de {decoded_name}"}
+    return {"status": "success", "message": f"Cancha fija de {base_name} desactivada. Se liberaron {deleted_count} reservas futuras."}
 
 # 📊 MÓDULO DE ANALÍTICAS
 @app.get("/api/analytics")

@@ -559,7 +559,7 @@
 
                 <div class="checkbox-container">
                     <input type="checkbox" id="is_recurring">
-                    <label for="is_recurring">📌 Cancha Fija (Apartar 4 Semanas)</label>
+                    <label for="is_recurring">📌 Cancha Fija (Se renueva automáticamente)</label>
                 </div>
 
                 <button type="submit">Confirmar Agenda</button>
@@ -1248,10 +1248,12 @@
                             <div class="client-info">
                                 <span class="badge">📌 Cancha Fija</span>
                                 <h4>${cliente.base_name}</h4>
-                                <p><strong>Partidos activos:</strong> ${cliente.bookings_count} semana(s)</p>
-                                <p><strong>Próximo encuentro:</strong> ${cliente.next_booking_date} a las ${cliente.next_booking_time}</p>
+                                <p><strong>📅 Día fijo:</strong> ${cliente.day_name}</p>
+                                <p><strong>⏱️ Hora:</strong> ${cliente.start_time}</p>
+                                <p><strong>💰 Monto:</strong> ₡${Number(cliente.amount_paid).toLocaleString('es-CR')}</p>
+                                <p><strong>Próximo encuentro:</strong> ${cliente.next_booking_date}</p>
                             </div>
-                            <button class="btn-trash" onclick="confirmarEliminarClienteFijo('${cliente.base_name}')" title="Eliminar Cancha Fija">
+                            <button class="btn-trash" onclick="confirmarEliminarClienteFijo(${cliente.id}, '${cliente.base_name.replace(/'/g, "\\'")}')" title="Eliminar Cancha Fija">
                                 <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                                     <path d="M8 3.5A1.5 1.5 0 0 1 9.5 2h5A1.5 1.5 0 0 1 16 3.5V4H8v-.5z"/>
                                     <rect x="3" y="4.5" width="18" height="2.5" rx="1"/>
@@ -1267,14 +1269,14 @@
                 .catch(() => mostrarAlerta("Error al cargar la lista de clientes fijos.", "error"));
             }
 
-            window.confirmarEliminarClienteFijo = function(baseName) {
-                clienteFijoAEliminar = baseName;
+            window.confirmarEliminarClienteFijo = function(ruleId, baseName) {
+                clienteFijoAEliminar = ruleId;
                 fixedModalMessage.innerHTML = `
                     <div class="modal-info-card">
                         <div><strong>👤 Cliente:</strong> <span>${baseName}</span></div>
                     </div>
                     ¿Deseas cancelar la cancha fija de <strong>${baseName}</strong>?<br><br>
-                    <small style="color: var(--text-muted);">Esta acción eliminará todas sus reservas futuras a partir de hoy. Las reservas pasadas permanecerán guardadas en el historial.</small>
+                    <small style="color: var(--text-muted);">Esta acción desactivará su renovación automática y eliminará sus reservas de hoy en adelante. Las reservas pasadas permanecerán guardadas en el historial.</small>
                 `;
                 fixedModal.style.display = 'flex';
             };
@@ -1286,17 +1288,16 @@
 
             btnConfirmFixed.addEventListener('click', function() {
                 if (clienteFijoAEliminar) {
-                    const encodedName = encodeURIComponent(clienteFijoAEliminar);
-                    fetch(`/api/fixed-clients/${encodedName}`, { method: 'DELETE' })
+                    fetch(`/api/fixed-clients/${clienteFijoAEliminar}`, { method: 'DELETE' })
                     .then(res => res.json())
                     .then(res => {
                         if (res.status === 'success') {
                             fixedModal.style.display = 'none';
                             clienteFijoAEliminar = null;
-                            mostrarAlerta("Cancha fija eliminada y espacios futuros liberados. 🏟️", "success");
+                            mostrarAlerta("Cancha fija desactivada y espacios futuros liberados. 🏟️", "success");
                             cargarClientesFijos();
                             calendar.refetchEvents();
-                        } else { mostrarAlerta("No se pudo eliminar la cancha fija.", "error"); }
+                        } else { mostrarAlerta(res.message || "No se pudo eliminar la cancha fija.", "error"); }
                     })
                     .catch(() => mostrarAlerta("Error al procesar la solicitud.", "error"));
                 }
@@ -1335,58 +1336,67 @@
             document.getElementById('bookingForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
 
-                const customerNameRaw = document.getElementById('customer_name').value;
+                const customerNameRaw = document.getElementById('customer_name').value.trim();
                 const dateInputValue = document.getElementById('booking_date').value;
                 const startTimeRaw = document.getElementById('start_time').value;
                 const amountPaidValue = parseFloat(document.getElementById('amount_paid').value);
 
                 const startHour = parseInt(startTimeRaw.split(':')[0]);
                 const endTimeFormatted = (startHour + 1) + ":00:00";
-
                 const esFija = document.getElementById('is_recurring').checked;
-                const totalSemanas = esFija ? 4 : 1;
-                
-                let fechaBase = new Date(dateInputValue + "T00:00:00");
-                let reservasExitosasCount = 0;
 
-                for (let i = 0; i < totalSemanas; i++) {
-                    let nuevaFecha = new Date(fechaBase);
-                    nuevaFecha.setDate(fechaBase.getDate() + (i * 7));
-
-                    const yyyy = nuevaFecha.getFullYear();
-                    const mm = String(nuevaFecha.getMonth() + 1).padStart(2, '0');
-                    const dd = String(nuevaFecha.getDate()).padStart(2, '0');
-                    const fechaFormateada = `${yyyy}-${mm}-${dd}`;
-
-                    const nombreFinal = esFija ? `${customerNameRaw} (Fijo ${i+1}/4)` : customerNameRaw;
-
-                    const data = {
-                        customer_name: nombreFinal,
-                        booking_date: fechaFormateada,
+                if (esFija) {
+                    const ruleData = {
+                        customer_name: customerNameRaw,
+                        start_date: dateInputValue,
                         start_time: startTimeRaw + ":00",
                         end_time: endTimeFormatted,
                         amount_paid: amountPaidValue
                     };
-
                     try {
-                        let response = await fetch('/api/bookings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+                        let response = await fetch('/api/fixed-rules', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(ruleData)
+                        });
                         let res = await response.json();
-                        if (res.status === 'error') { mostrarAlerta(`Semana ${i+1} fallida: ${res.message}`, "error"); } else { reservasExitosasCount++; }
-                    } catch (err) { mostrarAlerta("Error de conexión con el servidor.", "error"); }
-                }
-
-                if (reservasExitosasCount > 0) {
-                    calendar.refetchEvents();
-                    if (!esFija) {
-                        mostrarAlerta("Cancha Agendada Correctamente ⚽", "success");
-                    } else if (reservasExitosasCount === 4) {
-                        mostrarAlerta("¡Cancha Fija bloqueada por las 4 semanas! 🔄", "success");
-                    } else {
-                        mostrarAlerta(`Se guardaron solo ${reservasExitosasCount} de las 4 semanas disponibles.`, "success");
+                        if (res.status === 'success') {
+                            calendar.refetchEvents();
+                            mostrarAlerta("¡Cancha Fija creada! Se mantendrá activa automáticamente. 🔄", "success");
+                            document.getElementById('bookingForm').reset();
+                            document.getElementById('amount_paid').value = "10000";
+                        } else {
+                            mostrarAlerta(res.message, "error");
+                        }
+                    } catch (err) {
+                        mostrarAlerta("Error de conexión con el servidor.", "error");
                     }
-                    
-                    document.getElementById('bookingForm').reset();
-                    document.getElementById('amount_paid').value = "10000";
+                } else {
+                    const data = {
+                        customer_name: customerNameRaw,
+                        booking_date: dateInputValue,
+                        start_time: startTimeRaw + ":00",
+                        end_time: endTimeFormatted,
+                        amount_paid: amountPaidValue
+                    };
+                    try {
+                        let response = await fetch('/api/bookings', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(data)
+                        });
+                        let res = await response.json();
+                        if (res.status === 'error') {
+                            mostrarAlerta(res.message, "error");
+                        } else {
+                            calendar.refetchEvents();
+                            mostrarAlerta("Cancha Agendada Correctamente ⚽", "success");
+                            document.getElementById('bookingForm').reset();
+                            document.getElementById('amount_paid').value = "10000";
+                        }
+                    } catch (err) {
+                        mostrarAlerta("Error de conexión con el servidor.", "error");
+                    }
                 }
             });
         });
